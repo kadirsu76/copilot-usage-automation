@@ -141,6 +141,22 @@ catch {
             }
         } | ConvertTo-Json -Depth 5 -Compress
     }
+    elseif ($scheduleFrequency -eq 'Month') {
+        $monthStart = (Get-Date).ToUniversalTime().Date.AddHours(8)
+        $monthStart = [datetime]::new($monthStart.Year, $monthStart.Month, 1, 8, 0, 0, [DateTimeKind]::Utc).AddMonths(1)
+        $scheduleBody = @{
+            properties = @{
+                description = 'Monthly Copilot Usage Report schedule on day 1 at 08:00 UTC'
+                startTime   = $monthStart.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                frequency   = 'Month'
+                interval    = 1
+                advancedSchedule = @{
+                    monthDays = @(1)
+                }
+                timeZone    = 'Etc/UTC'
+            }
+        } | ConvertTo-Json -Depth 5 -Compress
+    }
     else {
         $scheduleBody = @{
             properties = @{

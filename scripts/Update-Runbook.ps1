@@ -26,7 +26,10 @@ param(
     [string]$SubscriptionId,
 
     [Parameter(Mandatory = $false)]
-    [string]$RunbookFile
+    [string]$RunbookFile,
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$ReportKeys = @('weekly', 'monthly')
 )
 
 Set-StrictMode -Version Latest
@@ -70,9 +73,9 @@ if ([string]::IsNullOrWhiteSpace($subscriptionIdValue)) {
     throw 'Unable to resolve Azure subscription ID.'
 }
 
+
 $normalizedBaseName = $BaseName.ToLowerInvariant().Replace('_', '-')
 $automationAccountName = "aa-$normalizedBaseName"
-$runbookName = "rb-$normalizedBaseName-report"
 
 if ([string]::IsNullOrWhiteSpace($RunbookFile)) {
     $RunbookFile = Join-Path $PSScriptRoot '..' 'runbook' 'Run-CopilotUsageReport.py'
@@ -82,32 +85,41 @@ $resolvedRunbookPath = [System.IO.Path]::GetFullPath($RunbookFile)
 if (-not (Test-Path $resolvedRunbookPath)) {
     throw "Runbook file not found at: $resolvedRunbookPath"
 }
+$template = Get-Content -Path $resolvedRunbookPath -Raw -Encoding UTF8
 
-Write-Host "Updating runbook '$runbookName' in '$automationAccountName'..." -ForegroundColor Cyan
-Write-Host "Source file: $resolvedRunbookPath"
+foreach ($key in $ReportKeys) {
+    $runbookName = "rb-$normalizedBaseName-$key"
+    Write-Host "Updating runbook '$runbookName' in '$automationAccountName'..." -ForegroundColor Cyan
+    Write-Host "Source file: $resolvedRunbookPath (REPORT_KEY=$key)"
 
-$draftUrl = "https://management.azure.com/subscriptions/${subscriptionIdValue}/resourceGroups/${ResourceGroupName}/providers/Microsoft.Automation/automationAccounts/${automationAccountName}/runbooks/${runbookName}/draft/content?api-version=2024-10-23"
-$publishUrl = "https://management.azure.com/subscriptions/${subscriptionIdValue}/resourceGroups/${ResourceGroupName}/providers/Microsoft.Automation/automationAccounts/${automationAccountName}/runbooks/${runbookName}/publish?api-version=2024-10-23"
-$runbookUrl = "https://management.azure.com/subscriptions/${subscriptionIdValue}/resourceGroups/${ResourceGroupName}/providers/Microsoft.Automation/automationAccounts/${automationAccountName}/runbooks/${runbookName}?api-version=2024-10-23"
+    $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) "$runbookName.py"
+    [System.IO.File]::WriteAllText($tempFile, $template.Replace('__REPORT_KEY__', $key), [System.Text.UTF8Encoding]::new($false))
 
-# Upload draft content
-Write-Host "Uploading draft content..." -ForegroundColor Cyan
-Invoke-Az { az rest --method put --url $draftUrl --headers 'Content-Type=text/plain; charset=utf-8' --body "@$resolvedRunbookPath" } | Out-Null
+    $baseUrl = "https://management.azure.com/subscriptions/${subscriptionIdValue}/resourceGroups/${ResourceGroupName}/providers/Microsoft.Automation/automationAccounts/${automationAccountName}/runbooks/${runbookName}"
+    $draftUrl = "${baseUrl}/draft/content?api-version=2024-10-23"
+    $publishUrl = "${baseUrl}/publish?api-version=2024-10-23"
+    $runbookUrl = "${baseUrl}?api-version=2024-10-23"
 
-# Publish runbook
-Write-Host "Publishing runbook..." -ForegroundColor Cyan
-Invoke-Az { az rest --method post --url $publishUrl } | Out-Null
+    Write-Host "Uploading draft content..." -ForegroundColor Cyan
+    Invoke-Az { az rest --method put --url $draftUrl --headers 'Content-Type=text/plain; charset=utf-8' --body "@$tempFile" } | Out-Null
 
-# Poll until Published
-Write-Host "Waiting for runbook to reach Published state..." -ForegroundColor Cyan
-for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Seconds 2
-    $stateJson = Invoke-Az { az rest --method get --url $runbookUrl --output json }
-    $state = $stateJson | ConvertFrom-Json
-    if ($state.properties.state -eq 'Published') {
-        Write-Host "Runbook '$runbookName' is now Published and ready." -ForegroundColor Green
-        return
+    Write-Host "Publishing runbook..." -ForegroundColor Cyan
+    Invoke-Az { az rest --method post --url $publishUrl } | Out-Null
+
+    Write-Host "Waiting for runbook to reach Published state..." -ForegroundColor Cyan
+    $published = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 2
+        $stateJson = Invoke-Az { az rest --method get --url $runbookUrl --output json }
+        $state = $stateJson | ConvertFrom-Json
+        if ($state.properties.state -eq 'Published') {
+            Write-Host "Runbook '$runbookName' is now Published and ready." -ForegroundColor Green
+            $published = $true
+            break
+        }
     }
+    if (-not $published) {
+        Write-Host "Runbook '$runbookName' publish submitted. Verification timed out but publication is in progress." -ForegroundColor Yellow
+    }
+    Remove-Item $tempFile -ErrorAction SilentlyContinue
 }
-
-Write-Host "Runbook publish request submitted. Verification timed out but publication is in progress." -ForegroundColor Yellow

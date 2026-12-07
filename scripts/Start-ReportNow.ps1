@@ -8,6 +8,9 @@
 .PARAMETER BaseName
     Base name used during deployment (default: copilotrep).
 
+.PARAMETER ReportKey
+    Which report to trigger: weekly (default) or monthly.
+
 .PARAMETER Wait
     Wait for the job to complete and stream progress.
 #>
@@ -21,6 +24,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$SubscriptionId,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ReportKey = 'weekly',
 
     [Parameter(Mandatory = $false)]
     [switch]$Wait,
@@ -80,7 +86,7 @@ if ([string]::IsNullOrWhiteSpace($subscriptionIdValue)) {
 
 $normalizedBaseName = $BaseName.ToLowerInvariant().Replace('_', '-')
 $automationAccountName = "aa-$normalizedBaseName"
-$runbookName = "rb-$normalizedBaseName-report"
+$runbookName = "rb-$normalizedBaseName-$ReportKey"
 
 if ($SyncRunbook.IsPresent) {
     $updateScript = Join-Path $PSScriptRoot 'Update-Runbook.ps1'

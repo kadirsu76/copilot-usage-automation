@@ -63,16 +63,35 @@ def get_automation_var(name: str, fallback: str = "") -> str:
     return fallback
 
 
-raw_period = get_automation_var("CopilotReport-Period", os.getenv("REPORT_PERIOD", "D28")).strip().upper()
+# Report identity. Bicep replaces the placeholder per runbook (e.g. 'weekly', 'monthly').
+# When unreplaced (local run / legacy runbook), the legacy single-report variables are used.
+REPORT_KEY = "__REPORT_KEY__"
+if REPORT_KEY.startswith("__"):
+    REPORT_KEY = ""
+
+
+def get_report_var(suffix: str, legacy_name: str, fallback: str = "") -> str:
+    """Reads 'CopilotReport-<key>-<suffix>' first, then falls back to the legacy shared variable."""
+    if REPORT_KEY:
+        val = get_automation_var(f"CopilotReport-{REPORT_KEY}-{suffix}", "")
+        if val and val.strip():
+            return val.strip()
+    return get_automation_var(legacy_name, fallback)
+
+
+raw_period = get_report_var("Period", "CopilotReport-Period", os.getenv("REPORT_PERIOD", "D28")).strip().upper()
 REPORT_PERIOD = "D28" if raw_period in ["D28", "D30", ""] else raw_period
 
 MAIL_SENDER = get_automation_var("CopilotReport-MailSender", os.getenv("MAIL_SENDER", "")).strip()
-_recipients_raw = get_automation_var("CopilotReport-MailRecipients", os.getenv("MAIL_RECIPIENTS", ""))
+_recipients_raw = get_report_var("Recipients", "CopilotReport-MailRecipients", os.getenv("MAIL_RECIPIENTS", ""))
 MAIL_RECIPIENTS = [e.strip() for e in _recipients_raw.split(",") if e.strip()]
 
-def get_default_subject() -> str:
-    """Returns fixed email subject with current date (no time component)."""
-    return f"Microsoft 365 Copilot Adoption & Usage Report - {datetime.now().strftime('%d %b %Y')}"
+def get_default_subject(period: str = "") -> str:
+    """Returns email subject with reporting window and current date (no time component)."""
+    labels = {"D7": "Last 7 Days", "D28": "Last 28 Days", "D90": "Last 90 Days", "D180": "Last 180 Days"}
+    window = labels.get((period or "").upper(), "")
+    middle = f" ({window})" if window else ""
+    return f"Microsoft 365 Copilot Adoption & Usage Report{middle} - {datetime.now().strftime('%d %b %Y')}"
 
 IDENTITY_ENDPOINT = os.getenv("IDENTITY_ENDPOINT") or os.getenv("MSI_ENDPOINT")
 IDENTITY_HEADER = os.getenv("IDENTITY_HEADER") or os.getenv("MSI_SECRET")
@@ -740,9 +759,9 @@ def main():
     parser.add_argument("--recipients", default=None, help="Comma-separated recipient emails")
     args, _ = parser.parse_known_args()
 
-    period_var = get_automation_var("CopilotReport-Period", REPORT_PERIOD)
+    period_var = REPORT_PERIOD
     sender_var = get_automation_var("CopilotReport-MailSender", MAIL_SENDER)
-    recipients_var = get_automation_var("CopilotReport-MailRecipients", ",".join(MAIL_RECIPIENTS))
+    recipients_var = ",".join(MAIL_RECIPIENTS)
 
     period = args.period or period_var or "D28"
     if period.upper() in ["D30", ""]:
@@ -750,9 +769,10 @@ def main():
     sender = (args.sender or sender_var or "").strip()
     recipients_str = args.recipients or recipients_var or ""
     recipients = [r.strip() for r in recipients_str.split(",") if r.strip()]
-    subject = get_default_subject()
+    subject = get_default_subject(period)
 
     logger.info("=== Azure Automation Copilot Usage Runbook Initialized ===")
+    logger.info(f"Report Key: {REPORT_KEY or '(legacy single report)'}")
     logger.info("Authentication Mode: Azure System-Assigned Managed Identity (Credential-free)")
     logger.info(f"Report Period: {period}")
     logger.info(f"Mail Sender: {sender or '(None - Dry Run)'}")

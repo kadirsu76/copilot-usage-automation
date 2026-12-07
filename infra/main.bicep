@@ -8,7 +8,7 @@ param location string = resourceGroup().location
 @maxLength(20)
 param baseName string = 'copilotrep'
 
-@description('Copilot usage telemetry reporting window: D7, D28, D90, D180')
+@description('DEPRECATED: ignored. Each report defines its own period (weekly=D7, monthly=D180).')
 @allowed([
   'D7'
   'D28'
@@ -20,10 +20,16 @@ param reportPeriod string = 'D28'
 @description('Sender mailbox address for report email delivery (leave blank for dry-run/preview)')
 param mailSender string = ''
 
-@description('Comma-separated list of recipient email addresses')
+@description('Shared fallback recipients (comma-separated). Used when a report has no recipients of its own.')
 param mailRecipients string = ''
 
-@description('Execution frequency: Week (every Monday at 08:00 UTC) or Day')
+@description('Recipients of the weekly (last 7 days) report. Blank = use mailRecipients.')
+param weeklyRecipients string = ''
+
+@description('Recipients of the monthly (last 180 days) report. Blank = use mailRecipients.')
+param monthlyRecipients string = ''
+
+@description('DEPRECATED: ignored. Weekly report runs Mondays 08:00 UTC, monthly report runs on the 1st at 08:00 UTC.')
 @allowed([
   'Week'
   'Day'
@@ -31,16 +37,29 @@ param mailRecipients string = ''
 param scheduleFrequency string = 'Week'
 
 var automationContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'f353d9bd-d4a6-484e-a77a-8050b599b867')
-var runbookContentBase64 = base64(loadTextContent('../runbook/Run-CopilotUsageReport.py'))
+var runbookTemplate = loadTextContent('../runbook/Run-CopilotUsageReport.py')
 var publishRunbookScriptContent = loadTextContent('publish-runbook.ps1')
 var publishRunbookScriptContentHash = base64(publishRunbookScriptContent)
 
 var normalizedBaseName = toLower(replace(baseName, '_', '-'))
 var automationAccountName = 'aa-${normalizedBaseName}'
-var runbookName = 'rb-${normalizedBaseName}-report'
-var scheduleName = 'sch-${normalizedBaseName}-${toLower(scheduleFrequency)}ly'
 var deploymentIdentityName = 'mi-${normalizedBaseName}-ds'
-var publishRunbookScriptName = 'ds-${normalizedBaseName}-publish-runbook'
+
+// One entry per report. Add a line here to create another runbook + variables + schedule.
+var reports = [
+  {
+    key: 'weekly'
+    period: 'D7'
+    frequency: 'Week'
+    recipients: weeklyRecipients
+  }
+  {
+    key: 'monthly'
+    period: 'D180'
+    frequency: 'Month'
+    recipients: monthlyRecipients
+  }
+]
 
 // 1. Temporary Deployment Identity for publishing runbook and linking schedule
 resource deploymentIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
@@ -63,37 +82,47 @@ resource automationAccount 'Microsoft.Automation/automationAccounts@2023-11-01' 
   }
 }
 
-// 3. Automation Python 3 Runbook
-resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' = {
-  name: runbookName
+// 3. Automation Python 3 Runbooks (one per report)
+resource runbooks 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' = [for r in reports: {
+  name: 'rb-${normalizedBaseName}-${r.key}'
   parent: automationAccount
   location: location
   properties: {
-    description: 'Generates Microsoft 365 Copilot adoption report with vector SVG trend and Excel attachment, dispatched via Graph API.'
+    description: 'Copilot adoption report (${r.key}, ${r.period}) dispatched via Graph API.'
     logActivityTrace: 0
     logProgress: true
     logVerbose: true
     runbookType: 'Python3'
     draft: {}
   }
-}
+}]
 
 // 4. Automation Variables
-resource periodVariable 'Microsoft.Automation/automationAccounts/variables@2024-10-23' = {
-  name: 'CopilotReport-Period'
+resource periodVariables 'Microsoft.Automation/automationAccounts/variables@2024-10-23' = [for r in reports: {
+  name: 'CopilotReport-${r.key}-Period'
   parent: automationAccount
   properties: {
-    description: 'Copilot reporting period window (D7, D28, D90, D180).'
+    description: 'Reporting period for the ${r.key} report (D7, D28, D90, D180).'
     isEncrypted: false
-    value: '"${reportPeriod}"'
+    value: '"${r.period}"'
   }
-}
+}]
+
+resource recipientVariables 'Microsoft.Automation/automationAccounts/variables@2024-10-23' = [for r in reports: {
+  name: 'CopilotReport-${r.key}-Recipients'
+  parent: automationAccount
+  properties: {
+    description: 'Comma-separated recipients of the ${r.key} report. Blank = fallback to CopilotReport-MailRecipients.'
+    isEncrypted: false
+    value: '"${r.recipients}"'
+  }
+}]
 
 resource mailSenderVariable 'Microsoft.Automation/automationAccounts/variables@2024-10-23' = {
   name: 'CopilotReport-MailSender'
   parent: automationAccount
   properties: {
-    description: 'Sender mailbox address for report email delivery.'
+    description: 'Sender mailbox address for report email delivery (shared by all reports).'
     isEncrypted: false
     value: '"${mailSender}"'
   }
@@ -103,7 +132,7 @@ resource mailRecipientsVariable 'Microsoft.Automation/automationAccounts/variabl
   name: 'CopilotReport-MailRecipients'
   parent: automationAccount
   properties: {
-    description: 'Comma-separated recipient email addresses.'
+    description: 'Fallback recipients used when a report-specific recipients variable is blank.'
     isEncrypted: false
     value: '"${mailRecipients}"'
   }
@@ -120,9 +149,9 @@ resource automationRoleForDeploymentScript 'Microsoft.Authorization/roleAssignme
   }
 }
 
-// 6. Deployment Script to publish Runbook and create JobSchedule
-resource publishRunbookScript 'Microsoft.Resources/deploymentScripts@2023-08-01' = {
-  name: publishRunbookScriptName
+// 6. Deployment Scripts to publish each Runbook and create its schedule
+resource publishRunbookScripts 'Microsoft.Resources/deploymentScripts@2023-08-01' = [for (r, i) in reports: {
+  name: 'ds-${normalizedBaseName}-publish-${r.key}'
   location: location
   kind: 'AzurePowerShell'
   identity: {
@@ -136,7 +165,7 @@ resource publishRunbookScript 'Microsoft.Resources/deploymentScripts@2023-08-01'
     cleanupPreference: 'OnSuccess'
     retentionInterval: 'P1D'
     timeout: 'PT30M'
-    forceUpdateTag: uniqueString(runbookContentBase64, publishRunbookScriptContentHash)
+    forceUpdateTag: uniqueString(replace(runbookTemplate, '__REPORT_KEY__', r.key), publishRunbookScriptContentHash)
     environmentVariables: [
       {
         name: 'RG_NAME'
@@ -148,15 +177,15 @@ resource publishRunbookScript 'Microsoft.Resources/deploymentScripts@2023-08-01'
       }
       {
         name: 'RUNBOOK_NAME'
-        value: runbook.name
+        value: runbooks[i].name
       }
       {
         name: 'SCHEDULE_NAME'
-        value: scheduleName
+        value: 'sch-${normalizedBaseName}-${r.key}'
       }
       {
         name: 'SCHEDULE_FREQUENCY'
-        value: scheduleFrequency
+        value: r.frequency
       }
       {
         name: 'AUTOMATION_API_VERSION'
@@ -164,7 +193,7 @@ resource publishRunbookScript 'Microsoft.Resources/deploymentScripts@2023-08-01'
       }
       {
         name: 'RUNBOOK_CONTENT_B64'
-        value: runbookContentBase64
+        value: base64(replace(runbookTemplate, '__REPORT_KEY__', r.key))
       }
     ]
     scriptContent: publishRunbookScriptContent
@@ -172,11 +201,12 @@ resource publishRunbookScript 'Microsoft.Resources/deploymentScripts@2023-08-01'
   dependsOn: [
     automationRoleForDeploymentScript
   ]
-}
+}]
 
 output automationAccountResourceId string = automationAccount.id
 output automationAccountName string = automationAccount.name
 output automationPrincipalId string = automationAccount.identity.principalId
-output runbookName string = runbook.name
-output scheduleName string = scheduleName
-output scheduleResourceId string = resourceId('Microsoft.Automation/automationAccounts/schedules', automationAccount.name, scheduleName)
+output runbookName string = runbooks[0].name
+output scheduleName string = 'sch-${normalizedBaseName}-weekly'
+output scheduleResourceId string = resourceId('Microsoft.Automation/automationAccounts/schedules', automationAccount.name, 'sch-${normalizedBaseName}-weekly')
+output runbookNames array = [for (r, i) in reports: runbooks[i].name]

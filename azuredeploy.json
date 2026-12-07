@@ -35,7 +35,7 @@
       "type": "string",
       "defaultValue": "",
       "metadata": {
-        "description": "Comma-separated list of recipient email addresses"
+        "description": "Shared fallback recipients (comma-separated)."
       }
     },
     "scheduleFrequency": {
@@ -47,6 +47,20 @@
       ],
       "metadata": {
         "description": "Report delivery schedule: Week (every Monday at 08:00 UTC) or Day"
+      }
+    },
+    "weeklyRecipients": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Recipients of the weekly (last 7 days) report. Blank = use mailRecipients."
+      }
+    },
+    "monthlyRecipients": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Recipients of the monthly (last 180 days) report. Blank = use mailRecipients."
       }
     }
   },
@@ -75,6 +89,12 @@
           },
           "scheduleFrequency": {
             "value": "[parameters('scheduleFrequency')]"
+          },
+          "weeklyRecipients": {
+            "value": "[parameters('weeklyRecipients')]"
+          },
+          "monthlyRecipients": {
+            "value": "[parameters('monthlyRecipients')]"
           }
         }
       }
