@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "11934028900663342298"
+      "templateHash": "17592624546694566940"
     }
   },
   "parameters": {
@@ -63,7 +63,7 @@
       "type": "string",
       "defaultValue": "",
       "metadata": {
-        "description": "Recipients of the monthly (last 180 days) report. Blank = use mailRecipients."
+        "description": "Recipients of the monthly (last 90 days) report. Blank = use mailRecipients."
       }
     },
     "scheduleFrequency": {
@@ -95,7 +95,7 @@
       },
       {
         "key": "monthly",
-        "period": "D180",
+        "period": "D90",
         "frequency": "Month",
         "recipients": "[parameters('monthlyRecipients')]"
       }

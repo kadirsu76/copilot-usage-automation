@@ -60,7 +60,7 @@
       "type": "string",
       "defaultValue": "",
       "metadata": {
-        "description": "Recipients of the monthly (last 180 days) report. Blank = use mailRecipients."
+        "description": "Recipients of the monthly (last 90 days) report. Blank = use mailRecipients."
       }
     }
   },

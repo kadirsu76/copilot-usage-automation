@@ -26,7 +26,7 @@ param mailRecipients string = ''
 @description('Recipients of the weekly (last 7 days) report. Blank = use mailRecipients.')
 param weeklyRecipients string = ''
 
-@description('Recipients of the monthly (last 180 days) report. Blank = use mailRecipients.')
+@description('Recipients of the monthly (last 90 days) report. Blank = use mailRecipients.')
 param monthlyRecipients string = ''
 
 @description('DEPRECATED: ignored. Weekly report runs Mondays 08:00 UTC, monthly report runs on the 1st at 08:00 UTC.')
@@ -55,7 +55,7 @@ var reports = [
   }
   {
     key: 'monthly'
-    period: 'D180'
+    period: 'D90'
     frequency: 'Month'
     recipients: monthlyRecipients
   }
