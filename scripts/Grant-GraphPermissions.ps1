@@ -33,7 +33,9 @@ param(
     [Parameter(Mandatory = $false)]
     [string[]]$GraphAppPermissions = @(
         'Reports.Read.All',
-        'Mail.Send'
+        'Mail.Send',
+        'User.Read.All',
+        'Organization.Read.All'
     )
 )
 

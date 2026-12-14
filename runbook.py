@@ -14,9 +14,10 @@ import io
 import csv
 import sys
 import json
+import base64
 import logging
-from datetime import datetime
-from typing import List, Dict, Any, Optional
+from datetime import datetime, date, timedelta
+from typing import List, Dict, Any, Optional, Tuple
 import requests
 
 try:
@@ -30,10 +31,18 @@ try:
 except ImportError:
     automationassets = None
 
+class _FlushingStreamHandler(logging.StreamHandler):
+    def emit(self, record):
+        super().emit(record)
+        self.flush()
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
+    handlers=[_FlushingStreamHandler(sys.stdout)],
+    force=True,
 )
 logger = logging.getLogger("azure_runbook")
 
@@ -72,7 +81,7 @@ if REPORT_KEY.startswith("__"):
 
 def get_report_var(suffix: str, legacy_name: str, fallback: str = "") -> str:
     """Reads 'CopilotReport-<key>-<suffix>' first, then falls back to the legacy shared variable."""
-    if REPORT_KEY:
+    if REPORT_KEY and REPORT_KEY != "report":
         val = get_automation_var(f"CopilotReport-{REPORT_KEY}-{suffix}", "")
         if val and val.strip():
             return val.strip()
@@ -144,40 +153,251 @@ def get_token() -> str:
     return token
 
 
+PAID_COPILOT_SERVICE_PLANS = {
+    "M365_COPILOT_APPS",
+    "M365_COPILOT_TEAMS",
+    "M365_COPILOT_BUSINESS_CHAT",
+    "M365_COPILOT_SHAREPOINT",
+    "M365_COPILOT_INTELLIGENT_SEARCH",
+    "MICROSOFT_365_COPILOT",
+}
+
+
+def _period_to_days(period: str) -> int:
+    mapping = {"D7": 7, "D28": 28, "D30": 28, "D90": 90, "D180": 180}
+    clean = (period or "D28").strip().upper()
+    if clean in mapping:
+        return mapping[clean]
+    if clean.startswith("D") and clean[1:].isdigit():
+        return int(clean[1:])
+    return 28
+
+
+def _parse_date(date_str: str) -> Optional[date]:
+    if not date_str:
+        return None
+    try:
+        return datetime.strptime(date_str.strip()[:10], "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _is_in_period(date_str: str, cutoff_date: date) -> bool:
+    dt = _parse_date(date_str)
+    return bool(dt and dt >= cutoff_date)
+
+
 def fetch_report(token: str, period: str = "D28") -> List[Dict[str, Any]]:
-    """Fetches Copilot usage user detail report from Graph API v2."""
+    """Fetches ALL pages of Copilot usage user detail report from Graph API v2."""
     if period.upper() in ["D30", ""]:
         period = "D28"
     url = f"https://graph.microsoft.com/beta/reports/getMicrosoft365CopilotUsageUserDetail(period='{period}')"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    logger.info(f"Querying Graph API user details: {url}")
-    try:
-        res = requests.get(url, headers=headers, allow_redirects=True, timeout=60)
-        res.raise_for_status()
-    except requests.exceptions.HTTPError as e:
-        err_body = res.text if 'res' in locals() else str(e)
-        logger.error(f"Graph API Request Failed (HTTP {res.status_code}): {err_body}")
-        if res.status_code == 403:
-            logger.error(
-                "403 Forbidden: The Managed Identity is missing 'Reports.Read.All' application permission, "
-                "or the Azure AD token cache has not propagated yet. "
-                "Run: pwsh ./scripts/Grant-GraphPermissions.ps1 -Mi <ManagedIdentityPrincipalId>"
-            )
-        raise
+    logger.info(f"Querying Graph API user details (paginated): {url}")
 
-    content_type = res.headers.get("Content-Type", "")
-    raw_text = res.text.strip()
+    raw_records: List[Dict[str, Any]] = []
+    pages = 0
+    max_pages = 50
+    seen_urls = set()
+    next_url: Optional[str] = url
 
-    if "application/json" in content_type or raw_text.startswith("{") or raw_text.startswith("["):
+    while next_url and pages < max_pages:
+        if next_url in seen_urls:
+            logger.warning(f"Stopping pagination: repeated @odata.nextLink detected on page {pages + 1}.")
+            break
+        seen_urls.add(next_url)
         try:
-            data = res.json()
-            raw_records = data.get("value", data) if isinstance(data, dict) else data
-            return [_normalize_record(r) for r in raw_records]
-        except Exception:
-            pass
+            res = requests.get(next_url, headers=headers, allow_redirects=True, timeout=60)
+            res.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            err_body = res.text if 'res' in locals() else str(e)
+            logger.error(f"Graph API Request Failed (HTTP {res.status_code}): {err_body}")
+            if res.status_code == 403:
+                logger.error(
+                    "403 Forbidden: The Managed Identity is missing 'Reports.Read.All' application permission, "
+                    "or the Azure AD token cache has not propagated yet. "
+                    "Run: pwsh ./scripts/Grant-GraphPermissions.ps1 -Mi <ManagedIdentityPrincipalId>"
+                )
+            raise
 
-    reader = csv.DictReader(io.StringIO(raw_text))
-    return [_normalize_record(row) for row in reader]
+        content_type = res.headers.get("Content-Type", "")
+        raw_text = res.text.strip()
+        pages += 1
+
+        if "application/json" in content_type or raw_text.startswith("{") or raw_text.startswith("["):
+            data = res.json()
+            if isinstance(data, dict):
+                page_items = data.get("value", [])
+                raw_records.extend(page_items)
+                candidate_next = data.get("@odata.nextLink")
+                logger.info(f"Usage report page {pages}: {len(page_items)} records (has nextLink={bool(candidate_next)})")
+                if not page_items or candidate_next == next_url:
+                    next_url = None
+                else:
+                    next_url = candidate_next
+            else:
+                raw_records.extend(data)
+                next_url = None
+        else:
+            reader = csv.DictReader(io.StringIO(raw_text))
+            raw_records.extend(list(reader))
+            next_url = None
+
+    logger.info(f"Fetched {len(raw_records)} raw usage records across {pages} page(s).")
+
+    # Compute period cutoff date from reportRefreshDate (fallback: today UTC)
+    ref_dates = [_parse_date(r.get("reportRefreshDate") or r.get("Report Refresh Date") or "") for r in raw_records]
+    valid_ref_dates = [d for d in ref_dates if d is not None]
+    ref_date = max(valid_ref_dates) if valid_ref_dates else datetime.utcnow().date()
+    cutoff_date = ref_date - timedelta(days=_period_to_days(period))
+    logger.info(f"Period cutoff date for {period}: {cutoff_date.isoformat()} (ref: {ref_date.isoformat()})")
+
+    return [_normalize_record(r, cutoff_date=cutoff_date) for r in raw_records]
+
+
+def fetch_licensed_copilot_users(token: str) -> Optional[List[Dict[str, str]]]:
+    """
+    Returns currently licensed Microsoft 365 Copilot users from Entra ID (/v1.0/subscribedSkus + /v1.0/users).
+    Detects any SKU containing paid M365 Copilot service plans (e.g. standalone Copilot, Business Premium + Copilot, E7).
+    Returns None if permissions (Organization.Read.All / User.Read.All) are missing so caller can fall back gracefully.
+    """
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+    try:
+        r_sku = requests.get("https://graph.microsoft.com/v1.0/subscribedSkus", headers=headers, timeout=30)
+        if r_sku.status_code == 403:
+            logger.warning(
+                "License filtering skipped: Managed Identity lacks 'Organization.Read.All' (HTTP 403 on /subscribedSkus). "
+                "Re-run scripts/Grant-GraphPermissions.ps1 to enable strict licensed-user filtering."
+            )
+            return None
+        r_sku.raise_for_status()
+        skus = r_sku.json().get("value", [])
+    except Exception as e:
+        logger.warning(f"License filtering skipped (could not query /subscribedSkus): {e}")
+        return None
+
+    copilot_plan_ids = set()
+    copilot_sku_ids = set()
+    matched_sku_names = []
+    for sku in skus:
+        plans = sku.get("servicePlans", [])
+        matching_plans = [
+            p.get("servicePlanId")
+            for p in plans
+            if (p.get("servicePlanName") or "").upper() in PAID_COPILOT_SERVICE_PLANS
+            and p.get("servicePlanId")
+        ]
+        if matching_plans:
+            copilot_plan_ids.update(matching_plans)
+            if sku.get("skuId"):
+                copilot_sku_ids.add(sku["skuId"])
+            matched_sku_names.append(f"{sku.get('skuPartNumber')} ({sku.get('consumedUnits', 0)})")
+
+    if not copilot_plan_ids and not copilot_sku_ids:
+        logger.warning("No paid Microsoft 365 Copilot SKUs found in /subscribedSkus; skipping license filter.")
+        return None
+
+    logger.info(f"Detected paid Copilot SKUs: {', '.join(matched_sku_names)}")
+
+    licensed_users: List[Dict[str, str]] = []
+    next_url: Optional[str] = (
+        "https://graph.microsoft.com/v1.0/users"
+        "?$select=id,displayName,userPrincipalName,accountEnabled,assignedLicenses,assignedPlans&$top=999"
+    )
+    try:
+        while next_url:
+            r_u = requests.get(next_url, headers=headers, timeout=60)
+            if r_u.status_code == 403:
+                logger.warning(
+                    "License filtering skipped: Managed Identity lacks 'User.Read.All' (HTTP 403 on /users). "
+                    "Re-run scripts/Grant-GraphPermissions.ps1 to enable strict licensed-user filtering."
+                )
+                return None
+            r_u.raise_for_status()
+            data = r_u.json()
+            for u in data.get("value", []):
+                has_enabled_plan = any(
+                    ap.get("capabilityStatus") == "Enabled" and ap.get("servicePlanId") in copilot_plan_ids
+                    for ap in u.get("assignedPlans", [])
+                )
+                if not has_enabled_plan:
+                    # Fallback check on assignedLicenses if assignedPlans is empty
+                    for lic in u.get("assignedLicenses", []):
+                        if lic.get("skuId") in copilot_sku_ids:
+                            disabled = set(lic.get("disabledPlans", []))
+                            if not copilot_plan_ids.issubset(disabled):
+                                has_enabled_plan = True
+                                break
+                if has_enabled_plan:
+                    upn = (u.get("userPrincipalName") or "").strip()
+                    if upn:
+                        licensed_users.append({
+                            "user_principal_name": upn,
+                            "display_name": (u.get("displayName") or upn.split("@")[0]).strip(),
+                        })
+            next_url = data.get("@odata.nextLink")
+    except Exception as e:
+        logger.warning(f"License filtering skipped (could not query /users): {e}")
+        return None
+
+    logger.info(f"Identified {len(licensed_users)} currently licensed Microsoft 365 Copilot users.")
+    return licensed_users
+
+
+def merge_licensed_with_usage(
+    licensed_users: Optional[List[Dict[str, str]]],
+    usage_records: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Reconciles Entra ID licensed Copilot users with Graph usage records:
+    - Excludes unlicensed / free Copilot Chat / former users.
+    - Includes currently licensed users with 0 recorded usage as Inactive.
+    """
+    if licensed_users is None:
+        return usage_records
+
+    usage_by_upn = {
+        (r.get("user_principal_name") or "").strip().lower(): r
+        for r in usage_records
+        if r.get("user_principal_name")
+    }
+
+    merged: List[Dict[str, Any]] = []
+    matched_count = 0
+    zero_usage_added = 0
+
+    for lu in licensed_users:
+        key = lu["user_principal_name"].lower()
+        if key in usage_by_upn:
+            rec = dict(usage_by_upn[key])
+            if not rec.get("display_name") or rec["display_name"] == rec["user_principal_name"].split("@")[0]:
+                rec["display_name"] = lu["display_name"]
+            merged.append(rec)
+            matched_count += 1
+        else:
+            merged.append({
+                "user_principal_name": lu["user_principal_name"],
+                "display_name": lu["display_name"],
+                "last_activity_date": "",
+                "is_active": False,
+                "apps_used": [],
+                "total_active_days": 0,
+                "prompts_submitted": 0,
+                "app_last_activity": {
+                    "Teams": "", "Chat": "", "Word": "", "Excel": "",
+                    "PowerPoint": "", "Outlook": "", "OneNote": "", "Loop": "",
+                },
+            })
+            zero_usage_added += 1
+
+    excluded_count = len(usage_records) - matched_count
+    logger.info(
+        f"License reconciliation complete: {len(merged)} licensed seats "
+        f"({matched_count} matched in usage report, {zero_usage_added} licensed with no usage record, "
+        f"{excluded_count} unlicensed/former users excluded)."
+    )
+    return merged
 
 
 def fetch_trend(token: str, period: str = "D28") -> List[Dict[str, Any]]:
@@ -200,7 +420,7 @@ def fetch_trend(token: str, period: str = "D28") -> List[Dict[str, Any]]:
     return []
 
 
-def _normalize_record(raw: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_record(raw: Dict[str, Any], cutoff_date: Optional[date] = None) -> Dict[str, Any]:
     def get_val(*keys: str) -> Optional[str]:
         for k in keys:
             if k in raw and raw[k] is not None:
@@ -222,8 +442,8 @@ def _normalize_record(raw: Dict[str, Any]) -> Dict[str, Any]:
         if len(raw["copilotActivityUserDetailsByPeriod"]) > 0:
             period_info = raw["copilotActivityUserDetailsByPeriod"][0] or {}
 
-    total_days = period_info.get("activeUsageDaysAllApps", 0) or 0
-    prompts = period_info.get("promptsSubmittedAllApps", 0) or 0
+    total_days = int(period_info.get("activeUsageDaysAllApps", 0) or 0)
+    prompts = int(period_info.get("promptsSubmittedAllApps", 0) or 0)
 
     app_last_activity = {
         "Teams": get_val("microsoftTeamsCopilotLastActivityDate", "Teams Copilot Last Activity Date") or "",
@@ -235,8 +455,12 @@ def _normalize_record(raw: Dict[str, Any]) -> Dict[str, Any]:
         "OneNote": get_val("oneNoteCopilotLastActivityDate", "OneNote Copilot Last Activity Date") or "",
         "Loop": get_val("loopCopilotLastActivityDate", "Loop Copilot Last Activity Date") or "",
     }
-    apps_used = [app for app, act_date in app_last_activity.items() if act_date]
-    is_active = bool(last_act or total_days > 0 or prompts > 0)
+    if cutoff_date is not None:
+        apps_used = [app for app, act_date in app_last_activity.items() if _is_in_period(act_date, cutoff_date)]
+        is_active = bool(total_days > 0 or prompts > 0 or _is_in_period(last_act, cutoff_date))
+    else:
+        apps_used = [app for app, act_date in app_last_activity.items() if act_date]
+        is_active = bool(total_days > 0 or prompts > 0)
 
     return {
         "user_principal_name": upn,
@@ -379,7 +603,7 @@ def aggregate_metrics(users: List[Dict[str, Any]], period: str = "D28", trend: L
     apps = ["Teams", "Chat", "Outlook", "Word", "Excel", "PowerPoint", "Loop", "OneNote"]
     app_stats = {}
     for app in apps:
-        count = sum(1 for u in users if u["app_last_activity"].get(app))
+        count = sum(1 for u in users if app in u.get("apps_used", []))
         rate = round((count / total_users * 100), 1) if total_users > 0 else 0.0
         app_stats[app] = {"active_count": count, "adoption_rate": rate}
 
@@ -779,9 +1003,11 @@ def main():
     logger.info(f"Mail Recipients: {recipients or '(None - Dry Run)'}")
 
     token = get_token()
-    users = fetch_report(token, period=period)
+    usage_records = fetch_report(token, period=period)
+    licensed_users = fetch_licensed_copilot_users(token)
+    users = merge_licensed_with_usage(licensed_users, usage_records)
     trend = fetch_trend(token, period=period)
-    logger.info(f"Retrieved {len(users)} user records and {len(trend)} trend points.")
+    logger.info(f"Reporting on {len(users)} users and {len(trend)} trend points.")
 
     metrics = aggregate_metrics(users, period=period, trend=trend)
     html_content = generate_html(metrics)
