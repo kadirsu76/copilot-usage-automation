@@ -699,12 +699,6 @@ def generate_html(metrics: Dict[str, Any]) -> str:
     if not inactive_rows:
         inactive_rows = '<tr><td colspan="3" style="padding:14px 10px;text-align:center;color:#15803d;font-size:12px;">All licensed accounts have recorded Copilot activity during this period.</td></tr>'
 
-    trend_title, trend_html = render_trend_table(
-        metrics.get("trend_points", []),
-        period=metrics.get("period", "D28"),
-        total_users=metrics.get("total_users", 30)
-    )
-
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -747,8 +741,6 @@ def generate_html(metrics: Dict[str, Any]) -> str:
                 </td>
             </tr>
         </table>
-
-        {f'<div style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#0f172a;margin:26px 0 10px 0;border-bottom:1px solid #e2e8f0;padding-bottom:6px;">{trend_title}</div>{trend_html}' if trend_html else ''}
 
         <div style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#0f172a;margin:26px 0 10px 0;border-bottom:1px solid #e2e8f0;padding-bottom:6px;">Application Penetration</div>
         {apps_table}
@@ -1006,10 +998,14 @@ def main():
     usage_records = fetch_report(token, period=period)
     licensed_users = fetch_licensed_copilot_users(token)
     users = merge_licensed_with_usage(licensed_users, usage_records)
-    trend = fetch_trend(token, period=period)
-    logger.info(f"Reporting on {len(users)} users and {len(trend)} trend points.")
 
-    metrics = aggregate_metrics(users, period=period, trend=trend)
+    metrics = aggregate_metrics(users, period=period, trend=[])
+    logger.info(
+        f"Summary Metrics ({period}) -> Assigned: {metrics['total_users']} | "
+        f"Active: {metrics['active_users']} ({metrics['adoption_rate']}%) | "
+        f"Prompts: {metrics['total_prompts']:,} (avg {metrics['avg_prompts']}/active) | "
+        f"Inactive: {metrics['inactive_users']}"
+    )
     html_content = generate_html(metrics)
     attachment = build_audit_attachment(users, period=period)
 
